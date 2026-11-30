@@ -1,0 +1,357 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudWatch dashboard and alarms for proactive monitoring of the Amazon MWAA
+  metadata database. Add-on to the MWAA recommended alarms. Creates one
+  dashboard with nine widgets and three alarms covering database connections
+  (warning and critical) and critical freeable memory.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Description: Name of the existing Amazon MWAA environment to monitor.
+    MinLength: 1
+    MaxLength: 80
+    AllowedPattern: "^[a-zA-Z][0-9a-zA-Z\\-_]*$"
+
+  NotificationEmail:
+    Type: String
+    Description: >
+      Email address subscribed to the alarms SNS topic. Leave blank to skip
+      creating a subscription (you can subscribe to the topic separately).
+    Default: ""
+    AllowedPattern: "^$|^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+    ConstraintDescription: Must be a valid email address or empty.
+
+  ExistingSnsTopicArn:
+    Type: String
+    Description: >
+      Optional ARN of an existing SNS topic to reuse. If provided, no new topic
+      is created and NotificationEmail is ignored.
+    Default: ""
+
+  FreeableMemoryWarningBytes:
+    Type: Number
+    Default: 536870912
+    Description: >
+      FreeableMemory warning line drawn on the dashboard, in bytes. Default
+      512 MB, matching the MWAA recommended DatabaseFreeableMemory alarm. This
+      stack does not create an alarm for it.
+    MinValue: 1
+
+  FreeableMemoryCriticalBytes:
+    Type: Number
+    Default: 268435456
+    Description: Critical threshold for FreeableMemory in bytes. Default 256 MB.
+    MinValue: 1
+
+  DatabaseConnectionsWarning:
+    Type: Number
+    Default: 80
+    Description: Warning threshold for writer database connection count.
+    MinValue: 1
+
+  DatabaseConnectionsCritical:
+    Type: Number
+    Default: 120
+    Description: Critical threshold for writer database connection count.
+    MinValue: 1
+
+Conditions:
+  CreateTopic: !Equals [!Ref ExistingSnsTopicArn, ""]
+  SubscribeEmail: !And
+    - !Condition CreateTopic
+    - !Not [!Equals [!Ref NotificationEmail, ""]]
+
+Resources:
+
+  # ---- SNS ----
+  # Customer managed key for encrypting AlertsTopic at rest (CKV_AWS_26).
+  # Don't switch the topic to the AWS-managed alias/aws/sns key: its policy
+  # doesn't allow cloudwatch.amazonaws.com and can't be edited, so every alarm
+  # action on the topic would fail. The AllowCloudWatchAlarms statement below
+  # is what lets this stack's alarms publish.
+  AlertsTopicKey:
+    Type: AWS::KMS::Key
+    Condition: CreateTopic
+    Properties:
+      Description: !Sub "Encrypts the ${EnvironmentName}-mwaa-db-alerts SNS topic."
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # Default key policy statement: lets IAM policies in this account
+          # grant access to the key, so the key stays manageable.
+          - Sid: EnableIAMUserPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*"
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateTopic
+    Properties:
+      TopicName: !Sub "${EnvironmentName}-mwaa-db-alerts"
+      DisplayName: !Sub "${EnvironmentName} MWAA DB Alerts"
+      KmsMasterKeyId: !GetAtt AlertsTopicKey.Arn
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: SubscribeEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ---- Dashboard ----
+  MWAADatabaseDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${EnvironmentName}-DB-Health"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {
+                "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Database Connections (Writer / Reader)",
+                  "metrics": [
+                    ["AWS/MWAA","DatabaseConnections","DatabaseRole","WRITER","Environment","${EnvironmentName}",{"label":"Writer"}],
+                    ["AWS/MWAA","DatabaseConnections","DatabaseRole","READER","Environment","${EnvironmentName}",{"label":"Reader"}]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Maximum",
+                  "view": "timeSeries", "stacked": false,
+                  "annotations": {
+                    "horizontal": [
+                      {"label":"Warning","value":${ConnWarn},"color":"#ff9900"},
+                      {"label":"Critical","value":${ConnCrit},"color":"#d13212"}
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Freeable Memory (bytes) — Writer",
+                  "metrics": [
+                    ["AWS/MWAA","FreeableMemory","DatabaseRole","WRITER","Environment","${EnvironmentName}"]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Minimum",
+                  "view": "timeSeries", "stacked": false,
+                  "annotations": {
+                    "horizontal": [
+                      {"label":"Warning","value":${MemWarn},"color":"#ff9900"},
+                      {"label":"Critical","value":${MemCrit},"color":"#d13212"}
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 6, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Database CPU Utilization (%) — Writer",
+                  "metrics": [
+                    ["AWS/MWAA","CPUUtilization","DatabaseRole","WRITER","Environment","${EnvironmentName}"]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false
+                }
+              },
+              {
+                "type": "metric", "x": 8, "y": 6, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Write Latency (seconds) — Writer",
+                  "metrics": [
+                    ["AWS/MWAA","WriteLatency","DatabaseRole","WRITER","Environment","${EnvironmentName}"]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false
+                }
+              },
+              {
+                "type": "metric", "x": 16, "y": 6, "width": 8, "height": 6,
+                "properties": {
+                  "title": "Disk Queue Depth — Writer",
+                  "metrics": [
+                    ["AWS/MWAA","DiskQueueDepth","DatabaseRole","WRITER","Environment","${EnvironmentName}"]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 12, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Write Throughput (bytes/sec) — Writer",
+                  "metrics": [
+                    ["AWS/MWAA","WriteThroughput","DatabaseRole","WRITER","Environment","${EnvironmentName}"]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false
+                }
+              },
+              {
+                "type": "metric", "x": 12, "y": 12, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Scheduler Health (Heartbeat, CPU & Memory %)",
+                  "metrics": [
+                    [{"expression":"FILL(hb, 0)","id":"hbfill","label":"Scheduler heartbeats per 5 min (missing = 0)"}],
+                    ["AmazonMWAA","SchedulerHeartbeat","Function","Scheduler","Environment","${EnvironmentName}",{"id":"hb","stat":"Sum","period":300,"visible":false}],
+                    ["AWS/MWAA","CPUUtilization","Cluster","Scheduler","Environment","${EnvironmentName}",{"label":"Scheduler CPU %","yAxis":"right"}],
+                    ["AWS/MWAA","MemoryUtilization","Cluster","Scheduler","Environment","${EnvironmentName}",{"label":"Scheduler Memory %","yAxis":"right"}]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false,
+                  "yAxis": {
+                    "left": {"min": 0, "label": "Heartbeats / 5 min", "showUnits": false},
+                    "right": {"min": 0, "max": 100, "label": "%", "showUnits": false}
+                  },
+                  "annotations": {
+                    "horizontal": [
+                      {"label":"Recommended alarm: < 1 heartbeat","value":1,"color":"#d13212","yAxis":"left"}
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "metric", "x": 0, "y": 18, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Tasks (Running / Queued)",
+                  "metrics": [
+                    ["AWS/MWAA","RunningTasks","Environment","${EnvironmentName}",{"label":"Running"}],
+                    ["AWS/MWAA","QueuedTasks","Environment","${EnvironmentName}",{"label":"Queued"}]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Maximum",
+                  "view": "timeSeries", "stacked": false
+                }
+              },
+              {
+                "type": "metric", "x": 12, "y": 18, "width": 12, "height": 6,
+                "properties": {
+                  "title": "Worker Memory Utilization (%)",
+                  "metrics": [
+                    ["AWS/MWAA","MemoryUtilization","Cluster","BaseWorker","Environment","${EnvironmentName}",{"label":"BaseWorker"}],
+                    ["AWS/MWAA","MemoryUtilization","Cluster","AdditionalWorker","Environment","${EnvironmentName}",{"label":"AdditionalWorker"}]
+                  ],
+                  "region": "${AWS::Region}", "period": 60, "stat": "Average",
+                  "view": "timeSeries", "stacked": false
+                }
+              }
+            ]
+          }
+        - ConnWarn: !Ref DatabaseConnectionsWarning
+          ConnCrit: !Ref DatabaseConnectionsCritical
+          MemWarn: !Ref FreeableMemoryWarningBytes
+          MemCrit: !Ref FreeableMemoryCriticalBytes
+
+  # ---- Alarms ----
+  # All DB alarms key on the writer role. MWAA emits AWS/MWAA DB metrics with
+  # both Environment AND DatabaseRole dimensions; querying without DatabaseRole
+  # returns no series, which silently breaks the alarms.
+  #
+  # This stack is an add-on to the MWAA recommended alarms. It does not
+  # re-create the 512 MiB FreeableMemory warning or any scheduler alarm,
+  # because the recommended alarms already cover those.
+  #
+  # Every alarm also notifies on return to OK, so responders know when
+  # connections and memory are back within thresholds after an incident.
+  FreeableMemoryCriticalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-DB-FreeableMemory-Critical"
+      AlarmDescription: >
+        MWAA writer DB freeable memory is critically low. Immediate action
+        required to prevent engine crash.
+      Namespace: AWS/MWAA
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DatabaseRole
+          Value: WRITER
+        - Name: Environment
+          Value: !Ref EnvironmentName
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !Ref FreeableMemoryCriticalBytes
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      OKActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+
+  DatabaseConnectionsWarningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-DB-Connections-Warning"
+      AlarmDescription: >
+        Writer DB connection count is elevated. Review DAG concurrency settings
+        and connection pooling.
+      Namespace: AWS/MWAA
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DatabaseRole
+          Value: WRITER
+        - Name: Environment
+          Value: !Ref EnvironmentName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref DatabaseConnectionsWarning
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      OKActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+
+  DatabaseConnectionsCriticalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${EnvironmentName}-DB-Connections-Critical"
+      AlarmDescription: >
+        Writer DB connections have reached a critical level. Connection storm
+        may cause memory exhaustion and engine crash.
+      Namespace: AWS/MWAA
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DatabaseRole
+          Value: WRITER
+        - Name: Environment
+          Value: !Ref EnvironmentName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: !Ref DatabaseConnectionsCritical
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      OKActions:
+        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+
+Outputs:
+  DashboardURL:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${EnvironmentName}-DB-Health"
+    Description: Direct link to the CloudWatch dashboard.
+
+  AlertsTopicArn:
+    Value: !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+    Description: SNS topic receiving alarm notifications.
+    Export:
+      Name: !Sub "${AWS::StackName}-AlertsTopicArn"
