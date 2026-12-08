@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# CloudFormation / CLI
+packaged-*.yaml
+*.packaged.yaml
+cfn-lint-report.txt
+
+# Local env
+.env
+.env.local
+
+# Build artifacts
+build/
+dist/
+
+
+# Temp AWS session creds (never commit)
+.mwaa_creds.env
+build.log
+
+# Local helper scripts
+inspect_docx.py
