@@ -28,6 +28,7 @@ aws cloudformation deploy \
   --stack-name "${STACK_NAME}" \
   --parameter-overrides \
       EnvironmentName="${ENV_NAME}" \
+      EnableSnsNotifications=true \
       NotificationEmail="${EMAIL}" \
   --no-fail-on-empty-changeset
 

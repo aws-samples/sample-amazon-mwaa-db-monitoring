@@ -21,7 +21,7 @@ REGION="${3:-${AWS_REGION:-us-east-1}}"
 
 case "${SCENARIO}" in
   baseline)            DAG_ID="mwaa_baseline_etl" ; CONF='{}' ;;
-  memory_pressure)     DAG_ID="mwaa_connection_storm" ; CONF='{"force_run": true, "connections_per_task": 75, "hold_seconds": 300, "work_mem_mb": 256, "sort_rows": 2000000}' ;;
+  memory_pressure)     DAG_ID="mwaa_connection_storm" ; CONF='{"force_run": true}' ;;
   scheduler_pressure)  DAG_ID="mwaa_scheduler_pressure" ; CONF='{}' ;;
   *)
     echo "Unknown scenario: ${SCENARIO}" >&2
@@ -48,6 +48,14 @@ else
   # Single-quote the conf so MWAA treats the whole JSON object as one argument.
   CLI_BODY="dags trigger ${DAG_ID} --conf '${COMPACT_CONF}'"
 fi
+
+# MWAA pauses newly uploaded DAGs. A run triggered on a paused DAG stays queued,
+# so unpause the DAG first. Unpausing an already active DAG does nothing.
+curl -sS --request POST \
+  "https://${WEBSERVER}/aws_mwaa/cli" \
+  --header "Authorization: Bearer ${CLI_TOKEN}" \
+  --header "Content-Type: text/plain" \
+  --data-raw "dags unpause ${DAG_ID}" > /dev/null
 
 RESULT="$(curl -sS --request POST \
   "https://${WEBSERVER}/aws_mwaa/cli" \

@@ -3,7 +3,8 @@ Description: >
   CloudWatch dashboard and alarms for proactive monitoring of the Amazon MWAA
   metadata database. Add-on to the MWAA recommended alarms. Creates one
   dashboard with nine widgets and three alarms covering database connections
-  (warning and critical) and critical freeable memory.
+  (warning and critical) and critical freeable memory, with optional Amazon SNS
+  notifications.
 
 Parameters:
   EnvironmentName:
@@ -13,11 +14,22 @@ Parameters:
     MaxLength: 80
     AllowedPattern: "^[a-zA-Z][0-9a-zA-Z\\-_]*$"
 
+  EnableSnsNotifications:
+    Type: String
+    Description: >
+      Required. Set to true to send alarm and OK notifications through Amazon
+      SNS, either to a new topic subscribed to NotificationEmail or to
+      ExistingSnsTopicArn. Set to false to create no SNS topic, subscription,
+      or KMS key. The alarms then have no actions, and you view their state in
+      the CloudWatch console.
+    AllowedValues: ["true", "false"]
+
   NotificationEmail:
     Type: String
     Description: >
-      Email address subscribed to the alarms SNS topic. Leave blank to skip
-      creating a subscription (you can subscribe to the topic separately).
+      Email address subscribed to the new alarms SNS topic. Required when
+      EnableSnsNotifications is true and ExistingSnsTopicArn is empty. Ignored
+      otherwise.
     Default: ""
     AllowedPattern: "^$|^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
     ConstraintDescription: Must be a valid email address or empty.
@@ -25,8 +37,9 @@ Parameters:
   ExistingSnsTopicArn:
     Type: String
     Description: >
-      Optional ARN of an existing SNS topic to reuse. If provided, no new topic
-      is created and NotificationEmail is ignored.
+      Optional ARN of an existing SNS topic to reuse when EnableSnsNotifications
+      is true. If provided, no new topic is created and NotificationEmail is
+      ignored.
     Default: ""
 
   FreeableMemoryWarningBytes:
@@ -56,11 +69,24 @@ Parameters:
     Description: Critical threshold for writer database connection count.
     MinValue: 1
 
+Rules:
+  # A new topic needs a subscriber; otherwise the alarms would notify no one.
+  EmailRequiredForNewTopic:
+    RuleCondition: !And
+      - !Equals [!Ref EnableSnsNotifications, "true"]
+      - !Equals [!Ref ExistingSnsTopicArn, ""]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref NotificationEmail, ""]]
+        AssertDescription: >
+          NotificationEmail is required when EnableSnsNotifications is true and
+          ExistingSnsTopicArn is empty.
+
 Conditions:
-  CreateTopic: !Equals [!Ref ExistingSnsTopicArn, ""]
-  SubscribeEmail: !And
-    - !Condition CreateTopic
-    - !Not [!Equals [!Ref NotificationEmail, ""]]
+  NotificationsEnabled: !Equals [!Ref EnableSnsNotifications, "true"]
+  NoExistingTopic: !Equals [!Ref ExistingSnsTopicArn, ""]
+  CreateTopic: !And
+    - !Condition NotificationsEnabled
+    - !Condition NoExistingTopic
 
 Resources:
 
@@ -109,9 +135,10 @@ Resources:
       DisplayName: !Sub "${EnvironmentName} MWAA DB Alerts"
       KmsMasterKeyId: !GetAtt AlertsTopicKey.Arn
 
+  # The EmailRequiredForNewTopic rule guarantees an email whenever the topic is created.
   AlertsEmailSubscription:
     Type: AWS::SNS::Subscription
-    Condition: SubscribeEmail
+    Condition: CreateTopic
     Properties:
       TopicArn: !Ref AlertsTopic
       Protocol: email
@@ -268,8 +295,10 @@ Resources:
   # re-create the 512 MiB FreeableMemory warning or any scheduler alarm,
   # because the recommended alarms already cover those.
   #
-  # Every alarm also notifies on return to OK, so responders know when
-  # connections and memory are back within thresholds after an incident.
+  # With notifications enabled, every alarm also notifies on return to OK, so
+  # responders know when connections and memory are back within thresholds
+  # after an incident. With EnableSnsNotifications=false, the alarms have no
+  # actions.
   FreeableMemoryCriticalAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -290,10 +319,14 @@ Resources:
       Threshold: !Ref FreeableMemoryCriticalBytes
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
-      AlarmActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
-      OKActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      AlarmActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
+      OKActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
 
   DatabaseConnectionsWarningAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -315,10 +348,14 @@ Resources:
       Threshold: !Ref DatabaseConnectionsWarning
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
-      OKActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      AlarmActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
+      OKActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
 
   DatabaseConnectionsCriticalAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -340,10 +377,14 @@ Resources:
       Threshold: !Ref DatabaseConnectionsCritical
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
-      AlarmActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
-      OKActions:
-        - !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+      AlarmActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
+      OKActions: !If
+        - NotificationsEnabled
+        - [!If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]]
+        - !Ref AWS::NoValue
 
 Outputs:
   DashboardURL:
@@ -351,7 +392,8 @@ Outputs:
     Description: Direct link to the CloudWatch dashboard.
 
   AlertsTopicArn:
-    Value: !If [CreateTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
+    Condition: NotificationsEnabled
+    Value: !If [NoExistingTopic, !Ref AlertsTopic, !Ref ExistingSnsTopicArn]
     Description: SNS topic receiving alarm notifications.
     Export:
       Name: !Sub "${AWS::StackName}-AlertsTopicArn"
