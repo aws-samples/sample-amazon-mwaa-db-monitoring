@@ -15,7 +15,7 @@ testing the dashboard end to end. **Do not use this for production workloads.**
   the DAGs bucket's server access logs. Its bucket policy lets only the S3 logging
   service write logs, and rejects requests that don't use TLS. Logs can take a few
   hours to start arriving. The bucket also has `DeletionPolicy: Retain`, and
-  `destroy.sh` doesn't delete it.
+  `destroy.sh` empties and deletes it too.
 
   > **Note:** The access-logs bucket also logs its own access to itself, only so
   > that security scanners that require logging on every S3 bucket pass (checkov
@@ -41,8 +41,8 @@ testing the dashboard end to end. **Do not use this for production workloads.**
 
 ## Cost note
 
-An idle `mw1.small` MWAA environment plus two NAT gateways costs roughly **$30-40
-per day** in `us-east-1`. Destroy the stack when you're done.
+An idle `mw1.small` MWAA environment plus two NAT gateways costs about **$15 per
+day** in `us-east-1`. Destroy the stack when you're done.
 
 ## Deploy
 
@@ -77,12 +77,17 @@ After the stack completes:
 
 ## Destroy
 
-**Warning:** The destroy script permanently deletes the S3 bucket and all DAGs
-stored in it. This action cannot be undone. Back up any DAGs you want to keep
-before running the destroy script.
+**Warning:** The destroy script permanently deletes the DAGs bucket, including
+every version of the DAGs stored in it, and the access-logs bucket. This action
+cannot be undone. Back up any DAGs you want to keep before running the destroy
+script.
 
 ```bash
 ./destroy.sh <environment-name> <region>
 ```
 
-The script deletes the stack and then empties and deletes the retained S3 bucket.
+The script deletes the stack and waits for the deletion to finish. It then empties
+the retained DAGs and access-logs buckets, removing all object versions and delete
+markers, and deletes both buckets. If the stack deletion fails, the script stops
+and leaves the buckets in place. The script doesn't delete the monitoring stack or
+the `MWAA-alarms-<environment-name>` recommended alarms stack.

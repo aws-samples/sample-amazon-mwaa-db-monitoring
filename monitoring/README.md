@@ -29,11 +29,14 @@ It only creates the alarms those don't cover. Scheduler health, database CPU, an
   - `<Env>-DB-Connections-Critical` (maximum > 120 for 1 minute)
   - `<Env>-DB-FreeableMemory-Critical` (minimum < 256 MB for 1 minute)
 
-  Each alarm notifies when it enters ALARM and again when it returns to OK.
-- **1 SNS topic** `<EnvironmentName>-mwaa-db-alerts` with an email subscription
-  (or reuse an existing topic via `ExistingSnsTopicArn`, see
-  [Share one topic with the MWAA recommended alarms](#share-one-topic-with-the-mwaa-recommended-alarms)).
-- **1 customer managed KMS key** that encrypts the topic at rest, with automatic
+  With `EnableSnsNotifications=true`, each alarm notifies when it enters ALARM and
+  again when it returns to OK. With `EnableSnsNotifications=false`, the alarms have no
+  actions, and you check their state in the CloudWatch console.
+- **1 SNS topic** `<EnvironmentName>-mwaa-db-alerts` with an email subscription, created
+  only when `EnableSnsNotifications=true` and `ExistingSnsTopicArn` is empty. To reuse
+  an existing topic instead, see
+  [Share one topic with the MWAA recommended alarms](#share-one-topic-with-the-mwaa-recommended-alarms).
+- **1 customer managed KMS key**, created with the topic, that encrypts the topic at rest, with automatic
   yearly rotation. Its key policy lets CloudWatch alarms in this account and Region
   use the key (`kms:Decrypt` and `kms:GenerateDataKey*`), which they need to publish
   to an encrypted topic. The AWS managed `alias/aws/sns` key doesn't work for alarm
@@ -47,8 +50,9 @@ All thresholds are parameters — override them to match your environment's base
 | Parameter | Default | Description |
 |---|---|---|
 | `EnvironmentName` | *(required)* | Name of your existing MWAA environment. |
-| `NotificationEmail` | *(empty)* | Email to subscribe to the new SNS topic. |
-| `ExistingSnsTopicArn` | *(empty)* | Reuse an existing topic instead of creating one. |
+| `EnableSnsNotifications` | *(required)* | `true` to send alarm and OK notifications through SNS. `false` to create no SNS topic, subscription, or KMS key, and leave the alarms without actions. |
+| `NotificationEmail` | *(empty)* | Email to subscribe to the new SNS topic. Required when `EnableSnsNotifications=true` and `ExistingSnsTopicArn` is empty. |
+| `ExistingSnsTopicArn` | *(empty)* | Reuse an existing topic instead of creating one. Used only when `EnableSnsNotifications=true`. |
 | `FreeableMemoryWarningBytes` | `536870912` (512 MB) | Warning line on the freeable memory widget. No alarm is created for it. |
 | `FreeableMemoryCriticalBytes` | `268435456` (256 MB) | Critical alarm threshold. |
 | `DatabaseConnectionsWarning` | `80` | Warning alarm threshold. |
@@ -68,8 +72,18 @@ aws cloudformation deploy \
   --stack-name mwaa-db-monitoring \
   --parameter-overrides \
       EnvironmentName=MyMWAAEnvironment \
+      EnableSnsNotifications=true \
       NotificationEmail=oncall@example.com
 ```
+
+`deploy.sh` always sets `EnableSnsNotifications=true`. To deploy without SNS
+notifications, use the AWS CLI with `EnableSnsNotifications=false` and leave out
+`NotificationEmail`.
+
+If `EnableSnsNotifications=true`, `ExistingSnsTopicArn` is empty, and `NotificationEmail`
+is missing, the stack fails with `Parameter validation failed: assertion error:
+NotificationEmail is required...` and ends in `ROLLBACK_COMPLETE` without creating
+resources. Delete that stack before you deploy again.
 
 To use different thresholds, add them to `--parameter-overrides`, for example
 `DatabaseConnectionsWarning=25 DatabaseConnectionsCritical=40`. When you update an
@@ -92,6 +106,7 @@ aws cloudformation deploy \
   --stack-name mwaa-db-monitoring \
   --parameter-overrides \
       EnvironmentName=MyMWAAEnvironment \
+      EnableSnsNotifications=true \
       ExistingSnsTopicArn=arn:aws:sns:<region>:<account-id>:MWAA-MyMWAAEnvironment-alarm-notifications
 ```
 
